@@ -25,6 +25,7 @@ public class PositionController {
      */
     @GetMapping("/list")
     public Result getPositionList(@RequestParam Map<String, Object> params
+          //这个Map的详细步骤
             /*@RequestParam(required = false) String keyword,
             @RequestParam(required = false) String location,
             @RequestParam(defaultValue = "1") Integer pageNum,

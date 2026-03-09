@@ -9,10 +9,15 @@ import org.springframework.web.socket.config.annotation.WebSocketHandlerRegistry
 @EnableWebSocket
 public class WebSocketConfig implements WebSocketConfigurer {
 
+    private final InterviewWebSocketHandler interviewWebSocketHandler;
+
+    public WebSocketConfig(InterviewWebSocketHandler interviewWebSocketHandler) {
+        this.interviewWebSocketHandler = interviewWebSocketHandler;
+    }
+
     @Override
     public void registerWebSocketHandlers(WebSocketHandlerRegistry registry) {
-        // 直接 new 一个对象
-        registry.addHandler(new AudioWebSocketHandler(), "/ws/interview")
-                .setAllowedOrigins("*");
+        registry.addHandler(interviewWebSocketHandler, "/ws/interview")
+                .setAllowedOrigins("*");  // 允许所有来源，方便测试
     }
 }
