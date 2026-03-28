@@ -2,12 +2,17 @@ package com.interview.config;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.interview.Service.ResumeService;
+import com.interview.pojo.InterviewContext;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 import org.springframework.web.socket.*;
 import org.springframework.web.socket.client.WebSocketClient;
 import org.springframework.web.socket.client.standard.StandardWebSocketClient;
 
+import javax.websocket.ContainerProvider;
+import javax.websocket.WebSocketContainer;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -18,56 +23,252 @@ import java.util.concurrent.ConcurrentHashMap;
 @Component
 public class InterviewWebSocketHandler implements WebSocketHandler {
 
-    // AI服务的WebSocket地址（AI组员提供的）
-    private static final String AI_WS_URL = "ws://127.0.0.1:8000/api/ws/interview";
+    @Autowired
+    private ResumeService resumeService;
 
-    // 保存每个移动端会话对应的AI会话
-    private final ConcurrentHashMap<String, WebSocketSession> mobileToAiSession = new ConcurrentHashMap<>();
-    // 保存每个AI会话对应的移动端会话
-    private final ConcurrentHashMap<String, WebSocketSession> aiToMobileSession = new ConcurrentHashMap<>();
-    // 保存每个会话的面试状态
-    private final ConcurrentHashMap<String, InterviewContext> interviewContexts = new ConcurrentHashMap<>();
+    // AI服务的WebSocket地址
+    private static final String AI_WS_URL = "ws://43.153.206.177:8000/api/ws/interview";
+
+    // 存储所有上下文，key: userName（用用户名关联三方）
+    private final ConcurrentHashMap<String, InterviewContext> contexts = new ConcurrentHashMap<>();
+
+    // 存储移动端会话，key: sessionId -> userName
+    private final ConcurrentHashMap<String, String> sessionToUser = new ConcurrentHashMap<>();
+
+    //储存
+    private final ConcurrentHashMap<String, JsonNode> cv_turn = new ConcurrentHashMap<>();
 
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final WebSocketClient webSocketClient = new StandardWebSocketClient();
+    private final WebSocketClient webSocketClient;
 
-    @Override
-    public void afterConnectionEstablished(WebSocketSession mobileSession) throws Exception {
-        String sessionId = mobileSession.getId();
-        log.info("移动端连接建立: {}", sessionId);
-
-        // 创建面试上下文
-        InterviewContext context = new InterviewContext();
-        context.setMobileSessionId(sessionId);
-        interviewContexts.put(sessionId, context);
-
-        // 建立与AI服务的连接
-        connectToAIService(mobileSession);
+    public InterviewWebSocketHandler() {
+        // 获取 WebSocket 容器并设置缓冲区大小
+        WebSocketContainer container = ContainerProvider.getWebSocketContainer();
+        container.setDefaultMaxTextMessageBufferSize(10 * 1024 * 1024);   // 10MB
+        container.setDefaultMaxBinaryMessageBufferSize(10 * 1024 * 1024); // 10MB
+        this.webSocketClient = new StandardWebSocketClient(container);
     }
 
-    private void connectToAIService(WebSocketSession mobileSession) {
-        String mobileSessionId = mobileSession.getId();
+    // ==================== 连接建立 ====================
+
+    @Override
+    public void afterConnectionEstablished(WebSocketSession session) throws Exception {
+        String query = session.getUri().getQuery();
+        String clientType = extractParam(query, "clientType");
+        String userName = extractParam(query, "userName");
+
+        log.info("新连接 - clientType: {}, userName: {}", clientType, userName);
+
+        if ("mobile".equals(clientType)) {
+            handleMobileConnection(session, userName);
+        } else if ("ue5".equals(clientType)) {
+            handleUE5Connection(session, userName);
+        } else {
+            log.error("未知的客户端类型: {}", clientType);
+            session.close(CloseStatus.POLICY_VIOLATION);
+        }
+    }
+
+    // ==================== 消息处理入口 ====================
+
+    @Override
+    public void handleMessage(WebSocketSession session, WebSocketMessage<?> message) throws Exception {
+        String sessionId = session.getId();
+        String userName = sessionToUser.get(sessionId);
+
+        if (userName == null) {
+            log.error("未找到用户信息，sessionId: {}", sessionId);
+            return;
+        }
+
+        InterviewContext context = contexts.get(userName);
+        if (context == null) {
+            log.error("未找到上下文，userName: {}", userName);
+            return;
+        }
+
+        // 判断消息来源
+        if (session.equals(context.getMobileSession())) {
+            // 移动端发来的消息
+            handleMobileMessage(context, message);
+        } else if (session.equals(context.getUe5Session())) {
+            // UE5端发来的消息
+            handleUE5Message(context, message);
+        } else {
+            log.warn("未知来源的消息");
+        }
+    }
+
+    // ==================== 移动端消息处理 ====================
+
+    private void handleMobileMessage(InterviewContext context, WebSocketMessage<?> message) throws IOException {
+        if (message instanceof TextMessage) {
+            handleMobileText(context, (TextMessage) message);
+        } else if (message instanceof BinaryMessage) {
+            handleMobileBinary(context, (BinaryMessage) message);
+        }
+    }
+
+    private void handleMobileText(InterviewContext context, TextMessage message) throws IOException {
+        String payload = message.getPayload();
+        log.info("收到移动端文本: {}", payload);
+
+        JsonNode jsonNode = objectMapper.readTree(payload);
+        String type = jsonNode.get("type").asText();
+
+        // 如果UE5还没准备好，暂存消息
+        if (!context.isUe5Ready()) {
+            log.info("UE5未就绪，暂存消息: {}", type);
+            context.addPendingMessage(message);
+
+            // 如果是init消息，告诉移动端正在等待
+            if ("init".equals(type)) {
+                sendToMobile(context.getMobileSession(),
+                        "{\"type\":\"waiting\",\"message\":\"正在等待数字人就绪...\"}");
+            }
+            return;
+        }
+
+        // UE5已就绪，正常转发
+        if (context.getAiSession() == null) {
+            log.error("AI会话不存在");
+            return;
+        }
+
+        switch (type) {
+            case "init":
+            case "cv_turn_metrics":
+            case "cv_metrics":
+            case "text":
+            case "end":
+                context.getAiSession().sendMessage(message);
+                log.info("已转发给AI: {}", type);
+                break;
+            default:
+                log.warn("未知消息类型: {}", type);
+                context.getAiSession().sendMessage(message);
+        }
+    }
+
+    private void handleMobileBinary(InterviewContext context, BinaryMessage message) throws IOException {
+        ByteBuffer buffer = message.getPayload();
+        byte[] audioBytes = new byte[buffer.remaining()];
+        buffer.get(audioBytes);
+
+        log.info("收到移动端音频流，大小: {} bytes", audioBytes.length);
+
+        if (audioBytes.length == 0) {
+            log.error("音频数据为空！");
+            return;
+        }
+
+        // 如果UE5没准备好，音频也可以暂存？通常音频不暂存，因为实时性要求高
+        if (!context.isUe5Ready()) {
+            log.warn("UE5未就绪，音频丢失");
+            return;
+        }
+
+        // 转发给AI
+        String base64Audio = Base64.getEncoder().encodeToString(audioBytes);
+        String audioMessage = String.format(
+                "{\"type\":\"audio\",\"audio_b64\":\"%s\"}", base64Audio
+        );
+        context.getAiSession().sendMessage(new TextMessage(audioMessage));
+        log.info("音频已转发给AI");
+    }
+
+    // ==================== UE5端消息处理 ====================
+
+    private void handleUE5Message(InterviewContext context, WebSocketMessage<?> message) {
+        log.info("收到UE5消息: {}", message);
+        // 暂时不需要处理UE5发来的消息
+    }
+
+    // ==================== 连接处理 ====================
+
+    private void handleMobileConnection(WebSocketSession session, String userName) {
+        // 创建上下文
+        InterviewContext context = new InterviewContext();
+        context.setMobileSession(session);
+        context.setUserName(userName);
+        context.setUe5Ready(false);
+
+        contexts.put(userName, context);
+        sessionToUser.put(session.getId(), userName);
+
+        log.info("移动端连接成功，userName: {}", userName);
+
+        // 连接AI服务
+        connectToAIService(session, userName);
+    }
+
+    private void handleUE5Connection(WebSocketSession session, String userName) {
+        InterviewContext context = contexts.get(userName);
+
+        if (context == null) {
+            log.error("未找到移动端上下文，userName: {}", userName);
+            try {
+                session.close(CloseStatus.POLICY_VIOLATION);
+            } catch (IOException e) {
+                log.error("关闭连接失败", e);
+            }
+            return;
+        }
+
+        // 如果已经有 UE5 连接并且是活跃的，直接拒绝新连接
+        if (context.getUe5Session() != null && context.getUe5Session().isOpen()) {
+            log.warn("已有 UE5 连接存在，拒绝新连接。当前连接ID: {}", context.getUe5Session().getId());
+            try {
+                // 先发个错误消息再关闭
+                session.sendMessage(new TextMessage("{\"type\":\"error\",\"message\":\"已有数字人连接\"}"));
+                session.close(CloseStatus.POLICY_VIOLATION.withReason("已有数字人连接，请勿重复连接"));
+            } catch (IOException e) {
+                log.error("关闭重复连接失败", e);
+            }
+            return;
+        }
+        // ===================================================
+
+        // 保存UE5会话
+        context.setUe5Session(session);
+        context.setUe5Ready(true);
+        sessionToUser.put(session.getId(), userName);
+
+        log.info("UE5连接成功，userName: {}", userName);
+
+        // 通知移动端：UE5已就绪
+        sendToMobile(context.getMobileSession(),
+                "{\"type\":\"ready\",\"message\":\"数字人已准备就绪，请开始面试\"}");
+
+        // 处理暂存的消息
+        processPendingMessages(context);
+    }
+
+    // ==================== AI服务连接 ====================
+
+    private void connectToAIService(WebSocketSession mobileSession, String userName) {
+        log.info("开始连接AI服务，userName: {}", userName);
 
         try {
             webSocketClient.doHandshake(
-                    new AiWebSocketHandler(mobileSessionId),
+                    new AiWebSocketHandler(userName),
                     AI_WS_URL
             ).addCallback(
                     aiSession -> {
-                        log.info("AI服务连接成功");
-                        mobileToAiSession.put(mobileSessionId, aiSession);
-                        aiToMobileSession.put(aiSession.getId(), mobileSession);
+                        InterviewContext context = contexts.get(userName);
+                        if (context != null) {
+                            context.setAiSession(aiSession);
+                            log.info("AI服务连接成功，userName: {}", userName);
 
-                        // 获取上下文
-                        InterviewContext context = interviewContexts.get(mobileSessionId);
-                        context.setAiSessionId(aiSession.getId());
-
-                        // 通知移动端连接成功，等待发送init
-                        sendToMobile(mobileSession, "{\"type\":\"connected\",\"message\":\"请发送init初始化面试\"}");
+                            // 通知移动端：AI已连接，等待UE5
+                            sendToMobile(mobileSession,
+                                    "{\"type\":\"ai_ready\",\"message\":\"AI服务已连接，等待数字人...\"}");
+                        }
                     },
                     error -> {
-                        log.error("AI服务连接失败", error);
-                        sendToMobile(mobileSession, "{\"type\":\"error\",\"message\":\"AI服务连接失败\"}");
+                        log.error("AI服务连接失败，userName: {}", userName, error);
+                        sendToMobile(mobileSession,
+                                "{\"type\":\"error\",\"message\":\"AI服务连接失败\"}");
                     }
             );
         } catch (Exception e) {
@@ -76,106 +277,120 @@ public class InterviewWebSocketHandler implements WebSocketHandler {
         }
     }
 
-    @Override
-    public void handleMessage(WebSocketSession mobileSession, WebSocketMessage<?> message) throws Exception {
-        String mobileSessionId = mobileSession.getId();
-        WebSocketSession aiSession = mobileToAiSession.get(mobileSessionId);
-        InterviewContext context = interviewContexts.get(mobileSessionId);
+    // ==================== 暂存消息处理 ====================
 
-        if (aiSession == null) {
-            log.error("AI会话不存在");
+    private void processPendingMessages(InterviewContext context) {
+        if (context.getPendingMessages().isEmpty()) {
+            log.info("没有暂存消息需要处理");
             return;
         }
 
-        if (message instanceof TextMessage) {
-            // 处理文本消息（JSON）
-            handleTextMessage(mobileSession, aiSession, context, (TextMessage) message);
-        } else if (message instanceof BinaryMessage) {
-            // 处理二进制消息（音频）
-            handleBinaryMessage(mobileSession, aiSession, context, (BinaryMessage) message);
-        }
-    }
+        log.info("开始处理暂存消息，数量: {}", context.getPendingMessages().size());
 
-    /**
-     * 处理文本消息（JSON）
-     */
-    private void handleTextMessage(WebSocketSession mobileSession, WebSocketSession aiSession,
-                                   InterviewContext context, TextMessage message) throws IOException {
-        String payload = message.getPayload();
-        log.info("收到移动端消息: {}", payload);
-
-        try {
-            JsonNode jsonNode = objectMapper.readTree(payload);
-            String type = jsonNode.get("type").asText();
-
-            switch (type) {
-                case "init":
-                    // 1. 转发init到AI服务
-                    aiSession.sendMessage(message);
-                    // 2. 保存初始化信息到上下文
-                    context.setInitData(payload);
-                    log.info("面试初始化完成");
-                    break;
-
-                case "cv_metrics":
-                    // CV实时帧指标（每500ms）
-                    log.info("收到CV实时数据");
-                    aiSession.sendMessage(message);
-                    break;
-
-                case "cv_turn_metrics":
-                    // CV回合汇总
-                    log.info("收到CV回合数据");
-                    aiSession.sendMessage(message);
-                    break;
-
-                case "end":
-                    // 结束面试
-                    log.info("结束面试");
-                    aiSession.sendMessage(message);
-                    break;
-
-                case "text":
-                    // 文字回答（与audio二选一）
-                    log.info("收到文字回答: {}", jsonNode.get("text").asText());
-                    aiSession.sendMessage(message);
-                    break;
-
-                default:
-                    log.warn("未知消息类型: {}", type);
-                    aiSession.sendMessage(message);
+        while (!context.getPendingMessages().isEmpty()) {
+            TextMessage msg = context.getPendingMessages().poll();
+            try {
+                context.getAiSession().sendMessage(msg);
+                log.info("暂存消息已发送到AI");
+            } catch (IOException e) {
+                log.error("发送暂存消息失败", e);
             }
-        } catch (Exception e) {
-            log.error("处理文本消息失败", e);
-            // 如果不是JSON或出错，直接转发
-            aiSession.sendMessage(message);
         }
     }
 
-    /**
-     * 处理二进制消息（音频）
-     * 注意：AI文档要求音频是WAV格式的base64，但前端可以直接发base64字符串
-     * 如果前端发的是二进制，需要转成base64再发给AI
-     */
-    private void handleBinaryMessage(WebSocketSession mobileSession, WebSocketSession aiSession,
-                                     InterviewContext context, BinaryMessage message) throws IOException {
-        ByteBuffer buffer = message.getPayload();
-        byte[] audioBytes = new byte[buffer.remaining()];
-        buffer.get(audioBytes);
+    // ==================== AI端消息处理器（内部类） ====================
 
-        log.info("收到音频流，大小: {} bytes", audioBytes.length);
+    private class AiWebSocketHandler implements WebSocketHandler {
+        private final String userName;
 
-        // 方案A：如果AI要求直接发二进制（但文档写的是base64）
-        // aiSession.sendMessage(message);
+        public AiWebSocketHandler(String userName) {
+            this.userName = userName;
+        }
 
-        // 方案B：将二进制转成base64，按AI文档格式发送
-        String base64Audio = Base64.getEncoder().encodeToString(audioBytes);
-        String audioMessage = String.format(
-                "{\"type\":\"audio\",\"audio_b64\":\"%s\"}", base64Audio
-        );
+        @Override
+        public void afterConnectionEstablished(WebSocketSession aiSession) throws Exception {
+            log.info("AI连接已建立，userName: {}", userName);
+        }
 
-        aiSession.sendMessage(new TextMessage(audioMessage));
+        @Override
+        public void handleMessage(WebSocketSession aiSession, WebSocketMessage<?> message) throws Exception {
+            log.info("========== AI 端有消息返回，userName: {} ==========", userName);
+
+            InterviewContext context = contexts.get(userName);
+            if (context == null) {
+                log.error("上下文不存在，userName: {}", userName);
+                return;
+            }
+
+            if (message instanceof TextMessage) {
+                handleAiText(context, (TextMessage) message);
+            } else if (message instanceof BinaryMessage) {
+                handleAiBinary(context, (BinaryMessage) message);
+            }
+        }
+
+        private void handleAiText(InterviewContext context, TextMessage message) throws IOException {
+            String payload = message.getPayload();
+            log.info("收到AI文本: {}", payload);
+
+            JsonNode root = objectMapper.readTree(payload);
+            String type = root.get("type").asText();
+
+            // 转发给移动端
+           context.getMobileSession().sendMessage(new TextMessage(payload));
+           log.info("已转发给移动端: {}", type);
+
+            // 如果是report，保存到数据库
+            if ("report".equals(type)) {
+                JsonNode data = root.get("data");
+                if (data != null) {
+                    resumeService.saveInterviewRecord(data, context);
+                    log.info("面试报告已保存");
+                }
+            }
+        }
+
+        private void handleAiBinary(InterviewContext context, BinaryMessage message) throws IOException {
+            ByteBuffer buffer = message.getPayload();
+            log.info("收到AI音频，大小: {} bytes", buffer.remaining());
+
+            // 转发给UE5数字人
+            if (context.isUe5Ready() && context.getUe5Session() != null) {
+                context.getUe5Session().sendMessage(new BinaryMessage(buffer));
+                log.info("音频已转发给UE5");
+            } else {
+                log.warn("UE5未就绪，音频丢失");
+                // 也可以转发给移动端作为后备
+                if (context.getMobileSession() != null) {
+                    context.getMobileSession().sendMessage(new BinaryMessage(buffer));
+                    log.info("音频已转发给移动端（后备）");
+                }
+            }
+        }
+
+        @Override
+        public void handleTransportError(WebSocketSession session, Throwable exception) throws Exception {
+            log.error("AI连接错误，userName: {}", userName, exception);
+        }
+
+        @Override
+        public void afterConnectionClosed(WebSocketSession session, CloseStatus closeStatus) throws Exception {
+            log.info("AI连接关闭，userName: {}, 状态: {}", userName, closeStatus);
+
+            InterviewContext context = contexts.get(userName);
+            if (context != null) {
+                sendToMobile(context.getMobileSession(),
+                        "{\"type\":\"ai_disconnected\",\"message\":\"AI服务断开\"}");
+            }
+        }
+
+        @Override
+        public boolean supportsPartialMessages() {
+            return false;
+        }
     }
+
+    // ==================== 错误处理 ====================
 
     @Override
     public void handleTransportError(WebSocketSession session, Throwable exception) throws Exception {
@@ -185,15 +400,23 @@ public class InterviewWebSocketHandler implements WebSocketHandler {
     @Override
     public void afterConnectionClosed(WebSocketSession session, CloseStatus closeStatus) throws Exception {
         String sessionId = session.getId();
-        log.info("连接关闭: {}, 状态: {}", sessionId, closeStatus);
+        String userName = sessionToUser.remove(sessionId);
 
-        // 清理资源
-        WebSocketSession aiSession = mobileToAiSession.remove(sessionId);
-        if (aiSession != null && aiSession.isOpen()) {
-            aiSession.close();
-            aiToMobileSession.remove(aiSession.getId());
+        if (userName != null) {
+            InterviewContext context = contexts.get(userName);
+            if (context != null) {
+                if (session.equals(context.getMobileSession())) {
+                    log.info("移动端连接关闭，userName: {}", userName);
+                    contexts.remove(userName);
+                } else if (session.equals(context.getUe5Session())) {
+                    log.info("UE5连接关闭，userName: {}", userName);
+                    context.setUe5Ready(false);
+                    context.setUe5Session(null);
+                }
+            }
         }
-        interviewContexts.remove(sessionId);
+
+        log.info("连接关闭: {}, 状态: {}", sessionId, closeStatus);
     }
 
     @Override
@@ -201,134 +424,26 @@ public class InterviewWebSocketHandler implements WebSocketHandler {
         return false;
     }
 
+    // ==================== 工具方法 ====================
+
+    private String extractParam(String query, String name) {
+        if (query == null) return null;
+        for (String pair : query.split("&")) {
+            String[] kv = pair.split("=");
+            if (kv.length == 2 && kv[0].equals(name)) {
+                return kv[1];
+            }
+        }
+        return null;
+    }
+
     private void sendToMobile(WebSocketSession mobileSession, String message) {
         try {
-            if (mobileSession.isOpen()) {
+            if (mobileSession != null && mobileSession.isOpen()) {
                 mobileSession.sendMessage(new TextMessage(message));
             }
         } catch (IOException e) {
             log.error("发送消息到移动端失败", e);
         }
-    }
-
-    /**
-     * AI服务的WebSocket处理器
-     */
-    private class AiWebSocketHandler implements WebSocketHandler {
-
-        private final String mobileSessionId;
-
-        public AiWebSocketHandler(String mobileSessionId) {
-            this.mobileSessionId = mobileSessionId;
-        }
-
-        @Override
-        public void afterConnectionEstablished(WebSocketSession aiSession) throws Exception {
-            log.info("AI连接已建立");
-        }
-
-        @Override
-        public void handleMessage(WebSocketSession aiSession, WebSocketMessage<?> message) throws Exception {
-            WebSocketSession mobileSession = aiToMobileSession.get(aiSession.getId());
-            if (mobileSession == null || !mobileSession.isOpen()) {
-                log.error("移动端会话不存在");
-                return;
-            }
-
-            if (message instanceof TextMessage) {
-                // AI返回的JSON结果（eval, speech_analysis, fusion等）
-                String payload = ((TextMessage) message).getPayload();
-                log.info("收到AI结果: {}", payload);
-
-                // 可以在这里解析并保存数据到数据库
-                processAIResult(payload, mobileSessionId);
-
-                // 转发给移动端
-                mobileSession.sendMessage(new TextMessage(payload));
-
-            } else if (message instanceof BinaryMessage) {
-                // AI返回的TTS音频流
-                ByteBuffer buffer = ((BinaryMessage) message).getPayload();
-                log.info("收到AI返回音频，大小: {} bytes", buffer.remaining());
-
-                // 直接转发给移动端播放
-                mobileSession.sendMessage(new BinaryMessage(buffer));
-            }
-        }
-
-        /**
-         * 处理AI返回的7项数据
-         */
-        private void processAIResult(String jsonResult, String sessionId) {
-            try {
-                JsonNode root = objectMapper.readTree(jsonResult);
-
-                // AI返回的各项数据
-                JsonNode eval = root.get("eval");                    // 雷达图打分
-                JsonNode speechAnalysis = root.get("speech_analysis"); // 语音分析
-                JsonNode fusion = root.get("fusion");                 // 情绪画像
-                JsonNode hireProbability = root.get("hire_probability"); // 录取概率
-                JsonNode challengeProgress = root.get("challenge_progress"); // 挑战进度
-                JsonNode hint = root.get("hint");                     // 提问提示
-
-                log.info("面试 {} 雷达图: {}", sessionId, eval);
-
-                // TODO: 保存到数据库
-                // saveToDatabase(sessionId, eval, speechAnalysis, ...);
-
-            } catch (Exception e) {
-                log.error("解析AI结果失败", e);
-            }
-        }
-
-        @Override
-        public void handleTransportError(WebSocketSession session, Throwable exception) throws Exception {
-            log.error("AI连接错误", exception);
-        }
-
-        @Override
-        public void afterConnectionClosed(WebSocketSession session, CloseStatus closeStatus) throws Exception {
-            log.info("AI连接关闭");
-
-            // 通知移动端
-            WebSocketSession mobileSession = aiToMobileSession.get(session.getId());
-            if (mobileSession != null && mobileSession.isOpen()) {
-                sendToMobile(mobileSession, "{\"type\":\"disconnected\",\"message\":\"AI服务断开\"}");
-            }
-
-            aiToMobileSession.remove(session.getId());
-            mobileToAiSession.remove(mobileSessionId);
-            interviewContexts.remove(mobileSessionId);
-        }
-
-        @Override
-        public boolean supportsPartialMessages() {
-            return false;
-        }
-    }
-
-    /**
-     * 面试上下文（保存每个会话的状态）
-     */
-    private static class InterviewContext {
-        private String mobileSessionId;
-        private String aiSessionId;
-        private String initData;
-        private boolean initialized = false;
-
-        // getters and setters
-        public String getMobileSessionId() { return mobileSessionId; }
-        public void setMobileSessionId(String mobileSessionId) { this.mobileSessionId = mobileSessionId; }
-
-        public String getAiSessionId() { return aiSessionId; }
-        public void setAiSessionId(String aiSessionId) { this.aiSessionId = aiSessionId; }
-
-        public String getInitData() { return initData; }
-        public void setInitData(String initData) {
-            this.initData = initData;
-            this.initialized = true;
-        }
-
-        public boolean isInitialized() { return initialized; }
     }
 }

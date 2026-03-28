@@ -22,7 +22,7 @@ public class LoginController {
     @PostMapping
     public Result userLogin(@RequestBody User user, HttpServletRequest request) {
         // 1. 参数校验
-        if (user == null || user.getPhone() == null || user.getPassword() == null) {
+        if (user == null || user.getId() == null || user.getPassword() == null) {
             return Result.error("账号密码不得为空！");
         }
 
@@ -33,15 +33,15 @@ public class LoginController {
         // 3. 如果登录成功，把用户信息存到Session
         if (loginInfo != null) {
             HttpSession session = request.getSession();
-            session.setAttribute("userPhone", loginInfo.getPhone());
+            session.setAttribute("userId", loginInfo.getId());
             session.setAttribute("userEmail", loginInfo.getEmail());
             session.setAttribute("userName", loginInfo.getUserName());
 
             // 设置session过期时间（120分钟）
             session.setMaxInactiveInterval(120 * 60);
 
-            log.info("用户登录成功，userPhone: {}, 邮箱: {}",
-                    loginInfo.getPhone(), loginInfo.getEmail());
+            log.info("用户登录成功，userId: {}, 邮箱: {}",
+                    loginInfo.getId(), loginInfo.getEmail());
 
             return Result.success(loginInfo);
         } else {
@@ -85,8 +85,8 @@ public class LoginController {
     @PostMapping("/register")
     public Result register(@RequestBody User user) {
         // 参数校验（Controller层只做简单校验）
-        if (user.getPhone() == null || user.getPhone().length() != 11) {
-            return Result.error("手机号格式错误");
+        if (user.getId() == null || user.getId().length() != 11) {
+            return Result.error("id格式错误");
         }
         if (user.getPassword() == null || user.getPassword().length() < 6) {
             return Result.error("密码至少6位");
@@ -98,58 +98,7 @@ public class LoginController {
         if (registeredUser != null) {
             return Result.success(registeredUser);
         } else {
-            return Result.error("注册失败");
+            return Result.error("注册失败,该账号已存在");
         }
     }
 }
-
-/*package com.interview.Controller;
-
-
-import com.interview.Service.LoginService;
-import com.interview.pojo.LoginInfo;
-import com.interview.pojo.Result;
-
-import com.interview.pojo.User;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpSession;
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.web.server.servlet.Session;
-import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
-import org.springframework.web.bind.annotation.RequestMapping;
-import org.springframework.web.bind.annotation.RestController;
-
-import java.net.http.HttpRequest;
-
-@Slf4j
-@RestController
-@RequestMapping("/Login")
-public class LoginController {
-
-    @Autowired
-    private LoginService loginService;
-
-    @PostMapping
-    public Result userLogin(@RequestBody User user,HttpServletRequest request){
-
-        //参数校验
-        if(user==null||user.getId()==null||user.getPassword()!=null){
-            return Result.error("账号密码不得为空！");
-        }
-
-        LoginInfo  loginInfo = loginService.login(user);
-
-        HttpSession httpSession = request.getSession();
-        httpSession.setAttribute("usrId",loginInfo.getId());
-        httpSession.setAttribute("usrName",loginInfo.getUserName());
-        httpSession.setAttribute("usrEmail",loginInfo.getEmail());
-
-        //设置过期时间
-        httpSession.setMaxInactiveInterval(120 * 60); // 120分钟 //ToDo 不够再加
-
-        return Result.success();
-    }
-}
-*/

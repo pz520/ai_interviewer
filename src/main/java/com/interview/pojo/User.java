@@ -10,7 +10,7 @@ import lombok.NoArgsConstructor;
 @NoArgsConstructor
 @AllArgsConstructor
  public class User {
-      String phone;
+      String id;
       String userName;
       String password;
       String email;

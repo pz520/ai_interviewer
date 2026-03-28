@@ -19,12 +19,14 @@ public class LoginServiceImpl implements LoginService {
 
     @Override
     public LoginInfo login(User user) {
-        User userSelect = loginMapper.selectUser(user);
+        QueryWrapper<User> wrapper = new QueryWrapper<>();
+        wrapper.eq("id",user.getId());
+        User userSelect = loginMapper.selectOne(wrapper);
         System.out.println("检验是否得到UsertSelect:"+userSelect);
         if(userSelect==null){
             return null;
         }else{
-            return new LoginInfo(userSelect.getPhone(), userSelect.getUserName(), userSelect.getEmail());
+            return new LoginInfo(userSelect.getId(), userSelect.getUserName(), userSelect.getEmail());
         }
     }
 
@@ -32,7 +34,7 @@ public class LoginServiceImpl implements LoginService {
     public LoginInfo register(User user) {
         // 1. 检查手机号是否已注册（业务逻辑放Service）
         QueryWrapper<User> wrapper = new QueryWrapper<>();
-        wrapper.eq("phone", user.getPhone());
+        wrapper.eq("id", user.getId());
         if (loginMapper.selectCount(wrapper) > 0) {
             return null;  // 手机号已注册，返回null
         }
@@ -43,7 +45,7 @@ public class LoginServiceImpl implements LoginService {
 
         loginMapper.insert(user);
         log.debug("{}",user);
-        return new LoginInfo(user.getPhone(), user.getUserName(), user.getEmail());
+        return new LoginInfo(user.getId(), user.getUserName(), user.getEmail());
     }
 
 

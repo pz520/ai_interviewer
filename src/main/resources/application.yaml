@@ -8,19 +8,28 @@ spring:
 
   servlet:
     multipart:
-      max-file-size: 10MB
-      max-request-size: 10MB
+      max-file-size: 30MB
+      max-request-size: 30MB
 
-
-
-
-  #数据库的连接信息
   datasource:
     #type: com.alibaba.druid.pool.DruidDataSource
     url: jdbc:mysql://localhost:3306/interview
     driver-class-name: com.mysql.cj.jdbc.Driver
     username: root
     password: hsp
+
+# AI端服务配置
+ai:
+  service:
+    url:
+      http: http://43.153.206.177:8000
+      ws: ws://43.153.206.177:8000
+
+
+
+
+  #数据库的连接信息
+
 
 
 # MyBatis-Plus 配置
@@ -41,3 +50,8 @@ logging:
     org.mybatis: debug
 server:
   port: 8081
+  address: 0.0.0.0
+  tomcat:                    # 👈 添加这行
+    max-http-form-post-size: -1
+    max-swallow-size: -1
+    connection-timeout: 60000 # 关键！监听所有网络接口
